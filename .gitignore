@@ -1,0 +1,6 @@
+datasets/
+checkpoints/
+classificationMap/
+.venv/
+.idea/
+__pycache__/
