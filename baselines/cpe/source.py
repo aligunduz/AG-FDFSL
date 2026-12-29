@@ -11,7 +11,7 @@ patches below are applied in memory, and train.py runs the result. FDFSL.py is n
 
 from pathlib import Path
 
-from mechanisms import MAPS
+from mechanisms import MAPS, NO_MICD
 
 REPO = Path(__file__).resolve().parents[2]
 PATCHES = []
@@ -26,6 +26,14 @@ def cpe_patches(config: dict) -> list[tuple[str, str]]:
     mode = config["cpe"]
     if mode == "original":
         return []
+    if mode == NO_MICD:  # Mapping returns its convolution and batch normalization only
+        return [
+            ("import models\n", "import models\nimport mechanisms\n"),
+            ("        x_attn = self.CAM(x)\n", ""),
+            ("        return x+x_attn\n", "        return x\n"),
+            ("    feature_encoder.apply(weights_init)\n",
+             "    feature_encoder.apply(weights_init)\n    mechanisms.remove_micd(feature_encoder)\n"),
+        ]
     if mode in MAPS:  # only the fixed map changes
         settings = "".join(f", {name}={value!r}" for name, value in config.items() if name != "cpe")
         return [

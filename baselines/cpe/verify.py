@@ -10,7 +10,10 @@
 5. "gaussian", for each sigma, differs from "original" only in the line that makes the fixed
    map. The map is a 2D Gaussian centred on the middle pixel in both branches, pos_embed keeps
    its initial values and is trained, and F = Map(x) + pos_embed * map.
-6. Every variant has its own experiment name, and original and none keep the old ones.
+6. "no_micd" has no hor_Block: both mappings return the output of their convolution and batch
+   normalization, once. The rest starts from the same weights and random state, and equals the
+   original network with only its mappings replaced.
+7. Every variant has its own experiment name, and original and none keep the old ones.
 """
 
 import ast
@@ -22,7 +25,7 @@ import sys
 
 import torch
 
-from mechanisms import MODES, make_config
+from mechanisms import MODES, make_config, remove_micd
 from source import REPO, build_source, original_source
 from train import experiment_name
 
@@ -132,6 +135,50 @@ def check_gaussian(name: str, bands: int, ref, ref_rng, net, rng, sigma: float) 
         check(grad is not None and bool(grad.abs().sum() > 0), f"{title} {domain}: pos_embed is trained")
 
 
+def check_no_micd(name: str, bands: int, ref, ref_rng, net, rng) -> None:
+    title = f"{name} no_micd"
+    remove_micd(net)  # the training script does this right after weights_init
+    weights = ref.state_dict()
+    rest = {key: value for key, value in weights.items() if "_mapping.CAM." not in key}
+    check(same_weights(rest, net.state_dict()) and torch.equal(ref_rng, rng),
+          f"{title}: everything but hor_Block has the same weights and random state as FDFSL.py")
+    check(not any(type(module).__name__ == "hor_Block" for module in net.modules()),
+          f"{title}: no hor_Block is left in either branch")
+    sizes = [sum(p.numel() for p in model.parameters()) for model in (ref, net)]
+    blocks = sum(p.numel() for cam in branches(ref) for p in cam.parameters())
+    check(sizes[0] - sizes[1] == blocks, f"{title} parameters: {sizes[0]} -> {sizes[1]}")
+
+    swapped = copy.deepcopy(ref)  # FDFSL.py's own network, with only its mappings replaced
+    swapped.source_mapping, swapped.target_mapping = (
+        torch.nn.Sequential(mapping.preconv, mapping.preconv_bn)
+        for mapping in (swapped.source_mapping, swapped.target_mapping))
+    for training in (True, False):
+        net.train(training)
+        swapped.train(training)
+        for domain in ("source", "target", "test"):
+            x = torch.randn(20, 128 if domain == "source" else bands, 9, 9).cuda()
+            seen = {}
+            branch = net.source_mapping if domain == "source" else net.target_mapping
+            hooks = [
+                branch.preconv_bn.register_forward_hook(lambda m, i, o: seen.update(mapped=o.clone())),
+                branch.register_forward_hook(lambda m, i, o: seen.update(returned=o.clone()))]
+            with torch.no_grad():
+                out, wanted = net(x, domain=domain), swapped(x, domain=domain)
+            for hook in hooks:
+                hook.remove()
+            check(torch.equal(seen["returned"], seen["mapped"]) and same(out, wanted),
+                  f"{title} {domain} {'train' if training else 'eval'}: Mapping returns BN(Conv(x)) once, "
+                  "same outputs as FDFSL.py with this mapping")
+
+    net.train()
+    for domain, mapping in (("source", net.source_mapping), ("target", net.target_mapping)):
+        x = torch.randn(20, 128 if domain == "source" else bands, 9, 9).cuda()
+        net.zero_grad()
+        net(x, domain=domain)[0].pow(2).sum().backward()
+        grad = mapping.preconv.weight.grad
+        check(grad is not None and bool(grad.abs().sum() > 0), f"{title} {domain}: the mapping is trained")
+
+
 def main() -> None:
     # Results/ is left out: FDFSL.py itself appends to those logs whenever it runs.
     changed = subprocess.check_output(
@@ -163,6 +210,15 @@ def main() -> None:
               f"gaussian sigma={sigma}: only the fixed map differs")
     check(make_config("gaussian") == make_config("gaussian", 1.5), "gaussian: the default sigma is 1.5")
 
+    no_micd = build_source(make_config("no_micd"))
+    expected = ["+import mechanisms",
+                "-        x_attn = self.CAM(x)",
+                "-        return x+x_attn",
+                "+        return x",
+                "+    mechanisms.remove_micd(feature_encoder)"]
+    check(changed_lines(original, no_micd, "no_micd") == sorted(expected),
+          "no_micd: only the use of hor_Block differs")
+
     configs = [make_config(mode) for mode in MODES if mode != "gaussian"]
     configs += [make_config("gaussian", sigma) for sigma in SIGMAS]
     names = [experiment_name(config, "IP", 5, "dev") for config in configs]
@@ -187,6 +243,8 @@ def main() -> None:
 
         for sigma, source in gaussian.items():
             check_gaussian(name, bands, ref, ref_rng, *network(source, bands, classes), sigma)
+
+        check_no_micd(name, bands, ref, ref_rng, *network(no_micd, bands, classes))
 
         zero = copy.deepcopy(ref)  # FDFSL.py's own network with E_pos = 0
         with torch.no_grad():

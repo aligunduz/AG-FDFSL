@@ -2,10 +2,12 @@
 
     python baselines/cpe/train.py --cpe none --dataset IP --mode dev
     python baselines/cpe/train.py --cpe gaussian --sigma 1.5 --dataset IP --mode dev
+    python baselines/cpe/train.py --cpe no_micd --dataset IP --mode dev
 
 --mode  quick: 1 split x 20 episodes, dev: 3 x 1000, final: 10 x 5000 (as in the notebook).
 Results go to RUNS_DIR/fdfsl_cpe-<variant>_<dataset>_k<k>_<mode>_ep<episodes>_log, in the
-same format as the original FDFSL runs. <variant> is original, none, or gaussian-s<sigma>.
+same format as the original FDFSL runs. <variant> is original, none,
+gaussian-s<sigma> or no_micd.
 Finished splits are skipped, so an interrupted run can be started again with the same command.
 With --wandb, dev and final experiments get one W&B run each, for all splits together (see
 tracking.py).
