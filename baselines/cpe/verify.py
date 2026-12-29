@@ -7,22 +7,30 @@
 3. "none" differs from "original" only in the CPE lines of the training script.
 4. "none" passes Map(x) on unchanged in the source and the target branch, and equals the
    original network with E_pos set to zero. Everything else starts from the same weights.
+5. "gaussian", for each sigma, differs from "original" only in the line that makes the fixed
+   map. The map is a 2D Gaussian centred on the middle pixel in both branches, pos_embed keeps
+   its initial values and is trained, and F = Map(x) + pos_embed * map.
+6. Every variant has its own experiment name, and original and none keep the old ones.
 """
 
 import ast
 import copy
 import difflib
+import math
 import subprocess
 import sys
 
 import torch
 
+from mechanisms import MODES, make_config
 from source import REPO, build_source, original_source
+from train import experiment_name
 
 sys.path.insert(0, str(REPO))
 import utils  # noqa: E402  (the repository's own module)
 
 IMPORT_COMMIT = "57f637f"  # "Import original FDFSL code (Qba-heu/FDFSL, 0e4c06b)"
+SIGMAS = (1.0, 1.5, 2.5)
 POSITION = {"source_mapping.CAM.pos_embed", "target_mapping.CAM.pos_embed"}
 
 
@@ -74,6 +82,56 @@ def run(net, x, domain):
     return outputs, seen["mapped"], seen["F"], branch.CAM
 
 
+def changed_lines(before: str, after: str, title: str) -> list[str]:
+    diff = [line for line in difflib.unified_diff(before.splitlines(), after.splitlines(),
+                                                  lineterm="", n=0)
+            if not line.startswith(("---", "+++", "@@"))]
+    print(f"Whole difference between the original and {title} training scripts:")
+    print("\n".join("    " + line for line in diff))
+    return sorted(diff)
+
+
+def branches(net):
+    return net.source_mapping.CAM, net.target_mapping.CAM
+
+
+def check_gaussian(name: str, bands: int, ref, ref_rng, net, rng, sigma: float) -> None:
+    title = f"{name} gaussian sigma={sigma}"
+    check(same_weights(ref.state_dict(), net.state_dict()) and torch.equal(ref_rng, rng),
+          f"{title}: same weights, pos_embed included, and random state as FDFSL.py")
+    wanted = torch.tensor([[math.exp(-((r - 4) ** 2 + (c - 4) ** 2) / (2 * sigma ** 2))
+                            for c in range(9)] for r in range(9)]).cuda()
+    check(all(cam.pos_encode.shape == old.pos_encode.shape
+              and cam.pos_encode.dtype == old.pos_encode.dtype
+              and torch.allclose(cam.pos_encode, wanted.expand_as(cam.pos_encode), rtol=1e-5, atol=1e-7)
+              for cam, old in zip(branches(net), branches(ref))),
+          f"{title}: both maps are the Gaussian centred on the middle pixel")
+
+    swapped = copy.deepcopy(ref)  # FDFSL.py's own network, with only its fixed map swapped
+    for cam, new in zip(branches(swapped), branches(net)):
+        cam.pos_encode = new.pos_encode.clone()
+    ref = copy.deepcopy(ref)
+    for training in (True, False):
+        for model in (ref, net, swapped):
+            model.train(training)
+        for domain in ("source", "target", "test"):
+            x = torch.randn(20, 128 if domain == "source" else bands, 9, 9).cuda()
+            out, mapped, f, cam = run(net, x, domain)
+            check(torch.equal(f, mapped + cam.scaler_pos * cam.pos_embed * cam.pos_encode)
+                  and same(out, run(swapped, x, domain)[0])
+                  and not torch.equal(out[1], run(ref, x, domain)[0][1]),
+                  f"{title} {domain} {'train' if training else 'eval'}: F = Map(x) + pos_embed * map, "
+                  "same outputs as FDFSL.py with this map")
+
+    net.train()
+    for domain, cam in zip(("source", "target"), branches(net)):
+        x = torch.randn(20, 128 if domain == "source" else bands, 9, 9).cuda()
+        net.zero_grad()
+        net(x, domain=domain)[0].pow(2).sum().backward()
+        grad = cam.pos_embed.grad
+        check(grad is not None and bool(grad.abs().sum() > 0), f"{title} {domain}: pos_embed is trained")
+
+
 def main() -> None:
     # Results/ is left out: FDFSL.py itself appends to those logs whenever it runs.
     changed = subprocess.check_output(
@@ -81,24 +139,37 @@ def main() -> None:
          ":(exclude)baselines", ":(exclude)Results"], text=True).split()
     check(not changed, f"original files unchanged since {IMPORT_COMMIT} {changed or ''}")
 
-    pristine, original, none = original_source(), build_source("original"), build_source("none")
+    pristine, original, none = original_source(), *(
+        build_source(make_config(mode)) for mode in ("original", "none"))
     built = definitions(original)
     expected = definitions(pristine.replace(".next()", ".__next__()"))  # for newer PyTorch
     check(all(built.get(name) == code for name, code in expected.items()),
           "original: every class and function is FDFSL.py's (only .next() became .__next__())")
 
-    diff = [line for line in difflib.unified_diff(original.splitlines(), none.splitlines(),
-                                                  lineterm="", n=0)
-            if not line.startswith(("---", "+++", "@@"))]
-    print("Whole difference between the original and none training scripts:")
-    print("\n".join("    " + line for line in diff))
     expected = ["+import mechanisms",
                 "-        self.pos_encode= torch.from_numpy(self.Position(9)).cuda()",
                 "-        self.pos_embed = nn.Parameter(torch.ones(1, dim, 9, 9))",
                 "+        self.cpe = mechanisms.build('none', dim)",
                 "-        x = x + self.scaler_pos *self.pos_embed*self.pos_encode",
                 "+        x = self.cpe(x)"]
-    check(sorted(diff) == sorted(expected), "none: only the CPE lines differ")
+    check(changed_lines(original, none, "none") == sorted(expected), "none: only the CPE lines differ")
+
+    gaussian = {sigma: build_source(make_config("gaussian", sigma)) for sigma in SIGMAS}
+    for sigma, source in gaussian.items():
+        expected = ["+import mechanisms",
+                    "-        self.pos_encode= torch.from_numpy(self.Position(9)).cuda()",
+                    f"+        self.pos_encode= mechanisms.build_map('gaussian', dim, cpe_sigma={sigma}).cuda()"]
+        check(changed_lines(original, source, f"gaussian sigma={sigma}") == sorted(expected),
+              f"gaussian sigma={sigma}: only the fixed map differs")
+    check(make_config("gaussian") == make_config("gaussian", 1.5), "gaussian: the default sigma is 1.5")
+
+    configs = [make_config(mode) for mode in MODES if mode != "gaussian"]
+    configs += [make_config("gaussian", sigma) for sigma in SIGMAS]
+    names = [experiment_name(config, "IP", 5, "dev") for config in configs]
+    print("\n".join("    " + name for name in names))
+    check(len(set(names)) == len(names) and names[:2] == [
+        "fdfsl_cpe-original_ip_k5_dev_ep1000_log", "fdfsl_cpe-none_ip_k5_dev_ep1000_log"],
+          "every variant has its own experiment name; original and none keep theirs")
 
     for name, bands, classes in (("UP", 103, 9), ("IP", 200, 16), ("SA", 204, 16)):
         ref, ref_rng = network(pristine, bands, classes)
@@ -113,6 +184,9 @@ def main() -> None:
               f"{name} none: only the two pos_embed tensors are gone, the rest is identical")
         sizes = [sum(p.numel() for p in net.parameters()) for net in (ref, non)]
         check(sizes[0] - sizes[1] == 2 * 100 * 9 * 9, f"{name} parameters: {sizes[0]} -> {sizes[1]}")
+
+        for sigma, source in gaussian.items():
+            check_gaussian(name, bands, ref, ref_rng, *network(source, bands, classes), sigma)
 
         zero = copy.deepcopy(ref)  # FDFSL.py's own network with E_pos = 0
         with torch.no_grad():

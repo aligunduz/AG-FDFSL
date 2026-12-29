@@ -1,15 +1,17 @@
-"""Builds the training script for one CPE mode from the repository's FDFSL.py.
+"""Builds the training script for one CPE variant from the repository's FDFSL.py.
 
 FDFSL.py is a script: importing it would start a training run. So its text is read, the
 patches below are applied in memory, and train.py runs the result. FDFSL.py is never written.
 
 1. The Colab patches are copied from the notebook cells that run the original FDFSL
-   (compatibility, split/episode settings, history.json, W&B curves, paper.json). The only
-   addition is the CPE mode in the W&B config and in paper.json.
+   (compatibility, split/episode settings, history.json, paper.json). Two things differ:
+   live values are printed instead of sent to W&B, and paper.json also has the CPE settings.
 2. The CPE patches are applied for every mode except "original".
 """
 
 from pathlib import Path
+
+from mechanisms import MAPS
 
 REPO = Path(__file__).resolve().parents[2]
 PATCHES = []
@@ -19,9 +21,18 @@ def patch(old: str, new: str) -> None:
     PATCHES.append((old, new))
 
 
-def cpe_patches(mode: str) -> list[tuple[str, str]]:
+def cpe_patches(config: dict) -> list[tuple[str, str]]:
+    """config comes from mechanisms.make_config."""
+    mode = config["cpe"]
     if mode == "original":
         return []
+    if mode in MAPS:  # only the fixed map changes
+        settings = "".join(f", {name}={value!r}" for name, value in config.items() if name != "cpe")
+        return [
+            ("import models\n", "import models\nimport mechanisms\n"),
+            ("        self.pos_encode= torch.from_numpy(self.Position(9)).cuda()\n",
+             f"        self.pos_encode= mechanisms.build_map({mode!r}, dim{settings}).cuda()\n"),
+        ]
     return [
         ("import models\n", "import models\nimport mechanisms\n"),
         ("        self.pos_encode= torch.from_numpy(self.Position(9)).cuda()\n",
@@ -36,9 +47,9 @@ def original_source() -> str:
     return (REPO / "FDFSL.py").read_text(encoding="utf-8")
 
 
-def build_source(mode: str) -> str:
+def build_source(config: dict) -> str:
     text = original_source().replace(".next()", ".__next__()")
-    for old, new in PATCHES + cpe_patches(mode):
+    for old, new in PATCHES + cpe_patches(config):
         if text.count(old) != 1:
             raise RuntimeError(f"Expected exactly once in FDFSL.py: {old!r}")
         text = text.replace(old, new)
@@ -77,38 +88,15 @@ patch("            test_end = time.time()\n", """            test_end = time.tim
                 json.dump({"split_seed": seeds[0], "history": history}, _f, indent=1)
 """)
 
-# ---- Notebook cell "W&B canlı grafikler"
-patch("utils.same_seeds(SPLIT)", '''_W, _prev = None, [0, 0]
-if os.environ.get("FDFSL_WANDB"):
-    try:
-        import wandb, atexit
-        _exp = os.path.basename(os.path.dirname(OUT))
-        _W = wandb.init(project=os.environ["FDFSL_WANDB"], name=f"{_exp}_split_{SPLIT:02d}", group=_exp, job_type="split",
-                        config=dict(method="FDFSL", cpe=os.environ["FDFSL_CPE"], dataset=Target_data, split=SPLIT, episodes=EPISODES,
-                                    k=TEST_LSAMPLE_NUM_PER_CLASS, learning_rate=LEARNING_RATE))
-        _W.define_metric("train/iteration")
-        _W.define_metric("train/*", step_metric="train/iteration")
-        _W.define_metric("test/*", step_metric="train/iteration")
-        def _summary():
-            _p = os.path.join(OUT, "paper.json")
-            if os.path.exists(_p):
-                _W.summary.update({"final/" + k: v for k, v in json.load(open(_p))["values"].items()})
-        atexit.register(_summary)
-    except Exception as e:
-        _W = None
-        print("episode 0: W&B canli kayit acilamadi:", e)
-utils.same_seeds(SPLIT)''')
-patch("        if (episode + 1) % 100 == 0:  # display", '''        if _W and (episode + 1) % 10 == 0:
-            _it = episode + 1
-            _acc10 = (total_hit - _prev[0]) / (total_num - _prev[1])  # son 10 episode
+# ---- Live values for the experiment's W&B run, printed for train.py (see tracking.py)
+patch("utils.same_seeds(SPLIT)", "_prev = [0, 0]\nutils.same_seeds(SPLIT)")
+patch("        if (episode + 1) % 100 == 0:  # display", '''        if (episode + 1) % 10 == 0:
+            _acc10 = (total_hit - _prev[0]) / (total_num - _prev[1])  # last 10 episodes
             _prev[:] = [total_hit, total_num]
-            _W.log({"train/iteration": _it, "train/loss": loss.item(), "train/fsl_loss": f_loss.item(),
-                    "train/domain_loss": domain_loss.item(), "train/accuracy": _acc10,
-                    "train/progress_percent": 100 * _it / EPISODES,
-                    "train/eta_minutes": (time.time() - train_start) / _it * (EPISODES - _it) / 60})
+            print("@live " + json.dumps({"episode": episode + 1, "train/loss": loss.item(), "train/fsl_loss": f_loss.item(),
+                                         "train/domain_loss": domain_loss.item(), "train/accuracy": _acc10}))
         if (episode + 1) % 100 == 0:  # display''')
-patch('            with open(os.path.join(OUT, "history.json"), "w") as _f:\n', '''            if _W:
-                _W.log({"train/iteration": episode + 1, **{"test/" + m: 100 * history[-1][m] for m in ("OA", "AA", "kappa")}})
+patch('            with open(os.path.join(OUT, "history.json"), "w") as _f:\n', '''            print("@live " + json.dumps({"episode": episode + 1, **{"test/" + m: 100 * history[-1][m] for m in ("OA", "AA", "kappa")}}))
             with open(os.path.join(OUT, "history.json"), "w") as _f:
 ''')
 
@@ -171,6 +159,6 @@ if _gpu:
 _P.update({m: 100 * history[-1][m] for m in ("OA", "AA", "kappa")})
 _env = dict(gpu=torch.cuda.get_device_name(0), torch=str(torch.__version__), cuda=torch.version.cuda,
             python=platform.python_version(), learning_rate=LEARNING_RATE,
-            cpe=os.environ["FDFSL_CPE"])
+            **json.loads(os.environ["FDFSL_CPE"]))
 with open(os.path.join(OUT, "paper.json"), "w") as _f: json.dump({"values": _P, "env": _env}, _f, indent=1)
 '''

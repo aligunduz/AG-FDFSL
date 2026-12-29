@@ -1,26 +1,68 @@
 """Central Position Encoding (CPE) variants for the MICD modules of FDFSL.
 
-FDFSL computes F = Map(x) + E_pos at the start of hor_Block.forward. There is one
-hor_Block for the source domain and one for the target domain.
+FDFSL computes F = Map(x) + E_pos at the start of hor_Block.forward, with
+E_pos = pos_embed * pos_encode: a trainable tensor times a fixed map that falls with the
+distance from the centre pixel. There is one hor_Block for the source domain and one for
+the target domain.
 
-"original" leaves the authors' code as it is. Every other mode is a module that takes
-Map(x), shaped (batch, dim, size, size), and returns F. To add a mechanism, add it to
-MECHANISMS; train.py and verify.py offer it automatically.
+"original" leaves the authors' code as it is. The other modes are of two kinds:
+- MAPS replace only the fixed map; pos_embed and the addition stay the authors' code.
+- MECHANISMS replace E_pos as a whole by a module that takes Map(x), shaped
+  (batch, dim, size, size), and returns F.
+To add a variant, add it to one of the two, and its settings to make_config and label.
 
 A mechanism with trainable layers draws random numbers when it is built, which shifts the
-random stream for the rest of the run. "none" draws nothing.
+random stream for the rest of the run. "none" and "gaussian" draw nothing.
 """
 
+import math
+
+import torch
 from torch import nn
+
+DEFAULT_SIGMA = 1.5  # pixels
+
+
+def gaussian_map(size: int, cpe_sigma: float) -> torch.Tensor:
+    """exp(-d^2 / (2 sigma^2)), d = Euclidean distance to the centre pixel, where it is 1.
+
+    The authors' map is 1 / (1 + ring), ring = Chebyshev distance: also 1 at the centre.
+    """
+    offset = torch.arange(size, dtype=torch.float64) - size // 2
+    profile = torch.exp(-offset ** 2 / (2 * cpe_sigma ** 2))
+    return torch.outer(profile, profile).float()
 
 
 def no_cpe(dim: int, size: int) -> nn.Module:
     return nn.Identity()  # F = Map(x)
 
 
+MAPS = {"gaussian": gaussian_map}
 MECHANISMS = {"none": no_cpe}
-MODES = ("original", *MECHANISMS)
+MODES = ("original", *MECHANISMS, *MAPS)
 
 
 def build(mode: str, dim: int, size: int = 9) -> nn.Module:
     return MECHANISMS[mode](dim, size)
+
+
+def build_map(mode: str, dim: int, size: int = 9, **settings) -> torch.Tensor:
+    """Shaped (dim, size, size) like the authors' map: the same values for every channel."""
+    return MAPS[mode](size, **settings).repeat(dim, 1, 1)
+
+
+def make_config(mode: str, sigma: float | None = None) -> dict:
+    """The settings of a variant, as saved in paper.json and W&B."""
+    if mode != "gaussian":
+        if sigma is not None:
+            raise ValueError(f"sigma is only for gaussian, not for {mode}")
+        return {"cpe": mode}
+    sigma = DEFAULT_SIGMA if sigma is None else float(sigma)
+    if not (math.isfinite(sigma) and sigma > 0):
+        raise ValueError("sigma must be a positive number")
+    return {"cpe": mode, "cpe_sigma": sigma}
+
+
+def label(config: dict) -> str:
+    """The variant's name in folders and W&B runs: original, none, gaussian-s1.5, ..."""
+    return config["cpe"] + (f"-s{config['cpe_sigma']}" if "cpe_sigma" in config else "")
