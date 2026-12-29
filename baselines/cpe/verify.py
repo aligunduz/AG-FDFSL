@@ -86,9 +86,10 @@ def run(net, x, domain):
 
 
 def changed_lines(before: str, after: str, title: str) -> list[str]:
+    # Blank lines are left out: difflib may list unchanged ones next to a change.
     diff = [line for line in difflib.unified_diff(before.splitlines(), after.splitlines(),
                                                   lineterm="", n=0)
-            if not line.startswith(("---", "+++", "@@"))]
+            if not line.startswith(("---", "+++", "@@")) and line[1:].strip()]
     print(f"Whole difference between the original and {title} training scripts:")
     print("\n".join("    " + line for line in diff))
     return sorted(diff)
