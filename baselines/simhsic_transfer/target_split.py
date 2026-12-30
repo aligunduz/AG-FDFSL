@@ -4,6 +4,7 @@ import argparse
 import json
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import torch
@@ -41,7 +42,8 @@ def install(saved: dict[str, torch.Tensor] | None) -> None:
                 load_backbone(new, saved)
             return new
 
-        code.network.Network = network
+        # Not set in the authors' module: their class looks up its own name there when it is created.
+        code.network = SimpleNamespace(Network=network)
         return code
 
     authors.load = load
