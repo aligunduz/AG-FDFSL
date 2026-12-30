@@ -15,6 +15,12 @@ To add a variant, add it to one of the two, and its settings to make_config and 
 its 1x1 convolution and batch normalization, once, without the outer residual addition.
 Compare it with "none" to see what the spectral interactions add.
 
+shallow_percent is an ablation of the feature fusion and works with every variant. FDFSL's
+fused feature is (shallow + deep) / 2; with a = shallow_percent / 100 it becomes
+a * shallow + (1 - a) * deep. 50 is the authors' fusion. The fused feature goes wherever the
+authors use it: classifiers, few-shot loss, CORAL and the 1-NN test. The distillation loss
+between the two branches stays as it is. It draws no random numbers.
+
 A mechanism with trainable layers draws random numbers when it is built, which shifts the
 random stream for the rest of the run. "none" and "gaussian" draw nothing.
 "no_micd" keeps the draws of the hor_Blocks that it removes, see remove_micd.
@@ -45,6 +51,7 @@ def no_cpe(dim: int, size: int) -> nn.Module:
 MAPS = {"gaussian": gaussian_map}
 MECHANISMS = {"none": no_cpe}
 NO_MICD = "no_micd"
+SHALLOW_PERCENTS = (0, 25, 50, 75, 100)
 MODES = ("original", *MECHANISMS, *MAPS, NO_MICD)
 
 
@@ -68,8 +75,12 @@ def remove_micd(network: nn.Module) -> None:
     del network.target_mapping.CAM
 
 
-def make_config(mode: str, sigma: float | None = None) -> dict:
+def make_config(mode: str, sigma: float | None = None, shallow: int | None = None) -> dict:
     """The settings of a variant, as saved in paper.json and W&B."""
+    if shallow is not None:
+        if shallow not in SHALLOW_PERCENTS:
+            raise ValueError(f"shallow must be one of {SHALLOW_PERCENTS}")
+        return dict(make_config(mode, sigma), shallow_percent=shallow)
     if mode != "gaussian":
         if sigma is not None:
             raise ValueError(f"sigma is only for gaussian, not for {mode}")
@@ -81,5 +92,6 @@ def make_config(mode: str, sigma: float | None = None) -> dict:
 
 
 def label(config: dict) -> str:
-    """The variant's name in folders and W&B runs: original, none, gaussian-s1.5, ..."""
-    return config["cpe"] + (f"-s{config['cpe_sigma']}" if "cpe_sigma" in config else "")
+    """The variant's name in folders and W&B runs: original, gaussian-s1.5, original-shallow25, ..."""
+    return (config["cpe"] + (f"-s{config['cpe_sigma']}" if "cpe_sigma" in config else "")
+            + (f"-shallow{config['shallow_percent']}" if "shallow_percent" in config else ""))

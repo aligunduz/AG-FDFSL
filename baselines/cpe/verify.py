@@ -13,7 +13,10 @@
 6. "no_micd" has no hor_Block: both mappings return the output of their convolution and batch
    normalization, once. The rest starts from the same weights and random state, and equals the
    original network with only its mappings replaced.
-7. Every variant has its own experiment name, and original and none keep the old ones.
+7. "shallow", for each percentage, differs from "original" only in the fusion line, and gives
+   the weighted sum of the two branches. 50 gives the original's outputs. At 0 and 100 the
+   branch without weight gets no gradient from the outputs.
+8. Every variant has its own experiment name, and original and none keep the old ones.
 """
 
 import ast
@@ -25,7 +28,7 @@ import sys
 
 import torch
 
-from mechanisms import MODES, make_config, remove_micd
+from mechanisms import MODES, SHALLOW_PERCENTS, make_config, remove_micd
 from source import REPO, build_source, original_source
 from train import experiment_name
 
@@ -180,6 +183,40 @@ def check_no_micd(name: str, bands: int, ref, ref_rng, net, rng) -> None:
         check(grad is not None and bool(grad.abs().sum() > 0), f"{title} {domain}: the mapping is trained")
 
 
+def check_fusion(name: str, bands: int, ref, ref_rng, net, rng, percent: int) -> None:
+    title = f"{name} shallow={percent}%"
+    check(same_weights(ref.state_dict(), net.state_dict()) and torch.equal(ref_rng, rng),
+          f"{title}: same weights and random state as FDFSL.py")
+    ref, share = copy.deepcopy(ref), percent / 100
+    for training in (True, False):
+        ref.train(training)
+        net.train(training)
+        for domain in ("source", "target", "test"):
+            x = torch.randn(20, 128 if domain == "source" else bands, 9, 9).cuda()
+            seen = {}
+            hooks = [
+                net.fc_norm.register_forward_hook(lambda m, i, o: seen.update(shallow=o)),
+                net.feature_encoder.register_forward_hook(lambda m, i, o: seen.update(deep=o))]
+            with torch.no_grad():
+                out, wanted = net(x, domain=domain), ref(x, domain=domain)
+            for hook in hooks:
+                hook.remove()
+            equal = all(torch.allclose(a, b, rtol=1e-4, atol=1e-4) for a, b in zip(out[:2], wanted[:2]))
+            check(torch.allclose(out[1], share * seen["shallow"] + (1 - share) * seen["deep"],
+                                 rtol=1e-4, atol=1e-4) and equal == (percent == 50),
+                  f"{title} {domain} {'train' if training else 'eval'}: weighted sum of the branches, "
+                  f"{'same outputs as' if percent == 50 else 'other outputs than'} FDFSL.py")
+
+    net.train()
+    x = torch.randn(20, bands, 9, 9).cuda()
+    net.zero_grad()
+    net(x, domain="target")[0].pow(2).sum().backward()
+    for branch, weight, used in (("shallow", net.fea_emd.weight, percent > 0),
+                                 ("deep", net.feature_encoder.conv.weight, percent < 100)):
+        check(bool(weight.grad.abs().sum() > 0) == used,
+              f"{title}: the {branch} branch {'gets' if used else 'gets no'} gradient from the outputs")
+
+
 def main() -> None:
     # Results/ is left out: FDFSL.py itself appends to those logs whenever it runs.
     changed = subprocess.check_output(
@@ -220,8 +257,17 @@ def main() -> None:
     check(changed_lines(original, no_micd, "no_micd") == sorted(expected),
           "no_micd: only the use of hor_Block differs")
 
+    fusion = {percent: build_source(make_config("original", shallow=percent))
+              for percent in SHALLOW_PERCENTS}
+    for percent, source in fusion.items():
+        expected = ["-        feature=(feature_shellow+feature_final)/2",
+                    f"+        feature={percent / 100}*feature_shellow+{1 - percent / 100}*feature_final"]
+        check(changed_lines(original, source, f"shallow={percent}%") == sorted(expected),
+              f"shallow={percent}%: only the fusion line differs")
+
     configs = [make_config(mode) for mode in MODES if mode != "gaussian"]
     configs += [make_config("gaussian", sigma) for sigma in SIGMAS]
+    configs += [make_config("original", shallow=percent) for percent in SHALLOW_PERCENTS]
     names = [experiment_name(config, "IP", 5, "dev") for config in configs]
     print("\n".join("    " + name for name in names))
     check(len(set(names)) == len(names) and names[:2] == [
@@ -244,6 +290,9 @@ def main() -> None:
 
         for sigma, source in gaussian.items():
             check_gaussian(name, bands, ref, ref_rng, *network(source, bands, classes), sigma)
+
+        for percent, source in fusion.items():
+            check_fusion(name, bands, ref, ref_rng, *network(source, bands, classes), percent)
 
         check_no_micd(name, bands, ref, ref_rng, *network(no_micd, bands, classes))
 

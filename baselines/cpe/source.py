@@ -6,7 +6,8 @@ patches below are applied in memory, and train.py runs the result. FDFSL.py is n
 1. The Colab patches are copied from the notebook cells that run the original FDFSL
    (compatibility, split/episode settings, history.json, paper.json). Two things differ:
    live values are printed instead of sent to W&B, and paper.json also has the CPE settings.
-2. The CPE patches are applied for every mode except "original".
+2. The CPE patches are applied for every mode except "original", and the fusion patch when
+   shallow_percent is set.
 """
 
 from pathlib import Path
@@ -35,7 +36,7 @@ def cpe_patches(config: dict) -> list[tuple[str, str]]:
              "    feature_encoder.apply(weights_init)\n    mechanisms.remove_micd(feature_encoder)\n"),
         ]
     if mode in MAPS:  # only the fixed map changes
-        settings = "".join(f", {name}={value!r}" for name, value in config.items() if name != "cpe")
+        settings = "".join(f", {name}={value!r}" for name, value in config.items() if name == "cpe_sigma")
         return [
             ("import models\n", "import models\nimport mechanisms\n"),
             ("        self.pos_encode= torch.from_numpy(self.Position(9)).cuda()\n",
@@ -51,13 +52,21 @@ def cpe_patches(config: dict) -> list[tuple[str, str]]:
     ]
 
 
+def fusion_patches(config: dict) -> list[tuple[str, str]]:
+    if "shallow_percent" not in config:
+        return []
+    shallow = config["shallow_percent"] / 100
+    return [("        feature=(feature_shellow+feature_final)/2\n",
+             f"        feature={shallow}*feature_shellow+{1 - shallow}*feature_final\n")]
+
+
 def original_source() -> str:
     return (REPO / "FDFSL.py").read_text(encoding="utf-8")
 
 
 def build_source(config: dict) -> str:
     text = original_source().replace(".next()", ".__next__()")
-    for old, new in PATCHES + cpe_patches(config):
+    for old, new in PATCHES + cpe_patches(config) + fusion_patches(config):
         if text.count(old) != 1:
             raise RuntimeError(f"Expected exactly once in FDFSL.py: {old!r}")
         text = text.replace(old, new)
@@ -158,6 +167,17 @@ with torch.no_grad():
     torch.cuda.synchronize(); _t0 = time.perf_counter()
     for _ in range(50): feature_encoder(_x, domain="test")
     torch.cuda.synchronize(); _P["forward_us_per_pixel"] = (time.perf_counter() - _t0) / 5000 * 1e6
+# Size of the two branches that the fusion adds up, over the test pixels: mean L2 norm, and
+# spread = root mean squared distance to the mean feature.
+_b = {"shallow": [], "deep": []}
+feature_encoder.fc_norm.register_forward_hook(lambda m, i, o: _b["shallow"].append(o.cpu()))
+feature_encoder.feature_encoder.register_forward_hook(lambda m, i, o: _b["deep"].append(o.cpu()))
+with torch.no_grad():
+    for _x, _y in test_loader: feature_encoder(_x.cuda(), domain="test")
+for _n, _v in _b.items():
+    _v = torch.cat(_v)
+    _P[_n + "_norm"] = _v.norm(dim=1).mean().item()
+    _P[_n + "_spread"] = _v.var(dim=0).sum().sqrt().item()
 _P.update(parameters=sum(p.numel() for p in feature_encoder.parameters()),
           macro_F1=100 * metrics.f1_score(labels, predict, average="macro"),
           peak_ram_mb=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024)

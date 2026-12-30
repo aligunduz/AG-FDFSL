@@ -3,11 +3,12 @@
     python baselines/cpe/train.py --cpe none --dataset IP --mode dev
     python baselines/cpe/train.py --cpe gaussian --sigma 1.5 --dataset IP --mode dev
     python baselines/cpe/train.py --cpe no_micd --dataset IP --mode dev
+    python baselines/cpe/train.py --cpe original --shallow 25 --dataset IP --mode dev
 
 --mode  quick: 1 split x 20 episodes, dev: 3 x 1000, final: 10 x 5000 (as in the notebook).
 Results go to RUNS_DIR/fdfsl_cpe-<variant>_<dataset>_k<k>_<mode>_ep<episodes>_log, in the
 same format as the original FDFSL runs. <variant> is original, none,
-gaussian-s<sigma> or no_micd.
+gaussian-s<sigma> or no_micd, followed by -shallow<percent> when --shallow is given.
 Finished splits are skipped, so an interrupted run can be started again with the same command.
 With --wandb, dev and final experiments get one W&B run each, for all splits together (see
 tracking.py).
@@ -23,7 +24,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from mechanisms import DEFAULT_SIGMA, MODES, label, make_config
+from mechanisms import DEFAULT_SIGMA, MODES, SHALLOW_PERCENTS, label, make_config
 from source import REPO, build_source
 from tracking import LIVE, ExperimentRun
 
@@ -82,6 +83,9 @@ def main() -> None:
     parser.add_argument("--cpe", choices=MODES, required=True)
     parser.add_argument("--sigma", type=float,
                         help=f"width of the gaussian in pixels (default {DEFAULT_SIGMA})")
+    parser.add_argument("--shallow", type=int, choices=SHALLOW_PERCENTS,
+                        help="percent of the shallow feature in the fusion, the rest is deep "
+                             "(default: the authors' line, which is 50)")
     parser.add_argument("--dataset", choices=("ALL", *TARGETS), required=True)
     parser.add_argument("--mode", choices=SETTINGS, required=True)
     parser.add_argument("--k", type=int, choices=range(1, 6), default=5)
@@ -91,7 +95,7 @@ def main() -> None:
                         help="W&B project; empty: no W&B. quick runs are never sent")
     args = parser.parse_args()
     try:
-        config = make_config(args.cpe, args.sigma)
+        config = make_config(args.cpe, args.sigma, args.shallow)
     except ValueError as error:
         parser.error(str(error))
     name = label(config)
